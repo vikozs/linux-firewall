@@ -44,10 +44,10 @@ import json
 import re
 import sys
 
-from ssh_exec import SSHConfig, parse_hosts, run_fleet, run_one
+from ssh_exec import SSHConfig, host_label, parse_hosts, run_fleet, run_one
 
-__version__ = "1.0.0"
-BUILD = "2026-07-31.initial"
+__version__ = "1.0.1"
+BUILD = "2026-12-30.1.0.1"
 
 PLAN_SCHEMA = "linux-firewall.rule-plan"
 RESULT_SCHEMA = "linux-firewall.apply-result"
@@ -90,6 +90,8 @@ def effective_policy(policy, host):
     groups = policy.get("groups") or {}
     hosts = policy.get("hosts") or {}
     defaults = policy.get("defaults")
+    if host not in hosts:
+        host = bare_host(host)      # policy names hosts, not user@host:port
 
     services, ports = set(), set()
 
@@ -110,6 +112,29 @@ def effective_policy(policy, host):
 
     managed = (host in hosts) or (defaults is not None)
     return services, ports, managed
+
+
+def bare_host(label):
+    """'user@web01:2222' -> 'web01' (same rules as ssh_exec.parse_hosts)."""
+    name = label.split("@", 1)[-1]
+    m = re.match(r"^([^:]*):\d+$", name)
+    return m.group(1) if m else name
+
+
+def ssh_port_arg(value):
+    """argparse type: '2222' or '2222/tcp' -> '2222/tcp', reject the rest."""
+    port = _norm_port(value)
+    if not re.fullmatch(r"\d{1,5}/tcp", port) or not 0 < int(port[:-4]) < 65536:
+        raise argparse.ArgumentTypeError("expected PORT or PORT/tcp, got %r" % value)
+    return port
+
+
+def port_covers(rule, port):
+    """True when a firewalld port rule ('20-30/tcp') includes port ('22/tcp')."""
+    m = re.fullmatch(r"(\d+)(?:-(\d+))?/(\w+)", rule)
+    number, _, proto = port.partition("/")
+    return bool(m and m.group(3) == proto
+                and int(m.group(1)) <= int(number) <= int(m.group(2) or m.group(1)))
 
 
 def _norm_port(p):
@@ -158,7 +183,25 @@ echo "===END==="
     return tmpl.replace("__FORCE_NFT__", force)
 
 
-def build_apply_script(zone, add_services, remove_services, add_ports, remove_ports):
+def _reload_guard(ssh_port):
+    """Shell test: true when a reload would close SSH.
+
+    `firewall-cmd --reload` discards runtime-only rules, so SSH access that is
+    open now but missing from the permanent config would be lost.
+    """
+    number, _, proto = ssh_port.partition("/")
+    svc = 'firewall-cmd %s--zone="$Z" --query-service=ssh >/dev/null 2>&1'
+    port = ('firewall-cmd %s--zone="$Z" --list-ports 2>/dev/null | '
+            "tr ' ' '\\n' | awk -F/ -v p=" + number + " -v t=" + proto +
+            """ '$2==t{n=split($1,r,"-"); if(p>=r[1]+0 && p<=r[n]+0) f=1} """
+            "END{exit !f}'")
+    return " || ".join("{ %s && ! { %s; }; }" % (c % "", c % "--permanent ")
+                       for c in (svc, port))
+
+
+def build_apply_script(zone, add_services, remove_services, add_ports,
+                       remove_ports, ssh_port=None):
+    """ssh_port arms the reload guard; None (--force) disables it."""
     lines = ["set -u", 'echo "===APPLY==="', 'Z=%s' % _shquote(zone)]
     for s in add_services:
         lines.append(_fw("--add-service=%s" % s, "add service %s" % s))
@@ -168,7 +211,12 @@ def build_apply_script(zone, add_services, remove_services, add_ports, remove_po
         lines.append(_fw("--add-port=%s" % p, "add port %s" % p))
     for p in remove_ports:
         lines.append(_fw("--remove-port=%s" % p, "remove port %s" % p))
-    lines.append('if firewall-cmd --reload >/dev/null 2>&1; then echo "reload|ok"; else echo "reload|fail"; fi')
+    reload = ('if firewall-cmd --reload >/dev/null 2>&1; '
+              'then echo "reload|ok"; else echo "reload|fail"; fi')
+    if ssh_port:
+        reload = ('if %s; then echo "reload|refused"; else %s; fi'
+                  % (_reload_guard(ssh_port), reload))
+    lines.append(reload)
     # verify: emit the resulting runtime set
     lines.append('echo "verify_services|$(firewall-cmd --zone="$Z" --list-services 2>/dev/null)"')
     lines.append('echo "verify_ports|$(firewall-cmd --zone="$Z" --list-ports 2>/dev/null)"')
@@ -179,7 +227,8 @@ def build_apply_script(zone, add_services, remove_services, add_ports, remove_po
 def _fw(op, label):
     # permanent change; report ok/fail per rule
     return ('if firewall-cmd --permanent --zone="$Z" %s >/dev/null 2>&1; '
-            'then echo "%s|ok"; else echo "%s|fail"; fi' % (op, label, label))
+            'then st=ok; else st=fail; fi; printf "%%s|%%s\\n" %s "$st"'
+            % (_shquote(op), _shquote(label)))
 
 
 def _shquote(s):
@@ -194,7 +243,7 @@ def _shquote(s):
 
 def split_sections(stdout):
     out, cur = {}, None
-    for line in stdout.splitlines():
+    for line in stdout.split("\n"):     # splitlines() also breaks on \f, U+0085...
         s = line.strip()
         m = re.match(r"^===([A-Z]+)===$", s)
         if m:
@@ -235,11 +284,14 @@ def parse_rule_block(lines):
 # Diff / lockout guard (pure)
 # ---------------------------------------------------------------------------
 
-def compute_changes(allowed_s, allowed_p, runtime_s, runtime_p, ssh_port, force):
-    add_s = sorted(allowed_s - runtime_s)
-    add_p = sorted(allowed_p - runtime_p)
-    rem_s = sorted(runtime_s - allowed_s)
-    rem_p = sorted(runtime_p - allowed_p)
+def compute_changes(allowed_s, allowed_p, runtime_s, runtime_p,
+                    permanent_s, permanent_p, ssh_port, force):
+    """apply edits the permanent config and reloads, so both sides count: a rule
+    missing from permanent vanishes on reload, one only in permanent appears."""
+    add_s = sorted(allowed_s - (runtime_s & permanent_s))
+    add_p = sorted(allowed_p - (runtime_p & permanent_p))
+    rem_s = sorted((runtime_s | permanent_s) - allowed_s)
+    rem_p = sorted((runtime_p | permanent_p) - allowed_p)
 
     blocked = []
     if not force:
@@ -247,9 +299,9 @@ def compute_changes(allowed_s, allowed_p, runtime_s, runtime_p, ssh_port, force)
             rem_s = [s for s in rem_s if s != "ssh"]
             blocked.append({"type": "service", "name": "ssh",
                             "reason": "would remove SSH access (use --force)"})
-        if ssh_port in rem_p:
-            rem_p = [p for p in rem_p if p != ssh_port]
-            blocked.append({"type": "port", "name": ssh_port,
+        for p in [p for p in rem_p if port_covers(p, ssh_port)]:
+            rem_p.remove(p)
+            blocked.append({"type": "port", "name": p,
                             "reason": "would remove the control SSH port (use --force)"})
     return {"add_services": add_s, "remove_services": rem_s,
             "add_ports": add_p, "remove_ports": rem_p, "blocked": blocked}
@@ -305,7 +357,7 @@ def host_record(res, policy, ssh_port, force):
     rec["rt_perm_drift"] = runtime_vs_permanent(rt_s, rt_p, pm_s, pm_p)
     if managed:
         rec["changes"] = compute_changes(allowed_s, allowed_p, rt_s, rt_p,
-                                         ssh_port, force)
+                                         pm_s, pm_p, ssh_port, force)
     else:
         rec["changes"] = {"add_services": [], "remove_services": [],
                           "add_ports": [], "remove_ports": [], "blocked": [],
@@ -567,15 +619,21 @@ def _confirm(prompt, force):
 def do_apply(plan, hosts, cfg, policy, ssh_port, guard_off, confirm_skip, results_path):
     say("linux-firewall %s [build %s] — apply%s"
         % (__version__, BUILD, " (--force: SSH guard OFF)" if guard_off else ""))
-    by_target = {h["target"]: h for h in hosts}
+    by_label = {host_label(h): h for h in hosts}
     results = []
     for prec in plan["hosts"]:
         if not prec["reachable"] or prec.get("backend") != "firewalld":
             continue
         if not prec.get("managed") or prec["counts"]["changes"] == 0:
             continue
-        host = by_target.get(prec["host"]) or {"target": prec["host"],
-                                               "user": None, "port": None}
+        host = by_label.get(prec["host"])
+        if host is None:
+            # -H is the boundary: never connect to a host only the plan names.
+            results.append({"host": prec["host"], "reachable": None,
+                            "error": "not in the -H host list",
+                            "status": "not_in_hosts"})
+            say("  %-40s skipped: not in the -H host list" % prec["host"])
+            continue
         # RE-VALIDATE against live ruleset
         live = run_one(host, build_discover_script(False), cfg)
         rec = host_record(live, policy, ssh_port, force=guard_off)
@@ -601,12 +659,17 @@ def do_apply(plan, hosts, cfg, policy, ssh_port, guard_off, confirm_skip, result
             continue
         out = run_one(host, build_apply_script(
             rec["default_zone"], ch["add_services"], ch["remove_services"],
-            ch["add_ports"], ch["remove_ports"]), cfg)
+            ch["add_ports"], ch["remove_ports"],
+            ssh_port=None if guard_off else ssh_port), cfg)
         parsed = _parse_apply(out)
         parsed.update({"host": prec["host"], "reachable": True,
                        "blocked": ch.get("blocked", [])})
         results.append(parsed)
         say("    %s (reload %s)" % (parsed["status"], parsed.get("reload", "?")))
+        if parsed.get("reload") == "refused":
+            say("    SSH is open only in the runtime config; a reload would close "
+                "it. Permanent rules were written but not loaded. Add SSH to the "
+                "policy, or use --force.")
     _write_results(results_path, plan, results)
     _summarize(results)
     return results
@@ -626,22 +689,21 @@ def _describe(ch):
 
 
 def _parse_apply(res):
-    if not res.ok:
-        return {"status": "unreachable", "applied": [], "failed": [],
-                "reload": None, "error": res.error}
     applied, failed, reload_ok = [], [], None
     for line in split_sections(res.stdout).get("APPLY", []):
         if "|" not in line:
             continue
-        label, st = line.split("|", 1)
+        label, st = line.rsplit("|", 1)
         st = st.strip()
         if label == "reload":
             reload_ok = st
         elif label.startswith(("add ", "remove ")):
             (applied if st == "ok" else failed).append(label)
     status = "applied" if not failed and reload_ok == "ok" else "partial"
+    if not res.ok:                    # connection lost: the rest is unknown
+        status = "error"
     return {"status": status, "applied": applied, "failed": failed,
-            "reload": reload_ok}
+            "reload": reload_ok, "error": res.error}
 
 
 def _write_results(path, plan, results):
@@ -663,6 +725,9 @@ def _summarize(results):
     say("\nApplied: %d  partial: %d  skipped: %d  converged: %d"
         % (c.get("applied", 0), c.get("partial", 0), c.get("skipped", 0),
            c.get("already_converged", 0)))
+    bad = sum(c.get(k, 0) for k in ("error", "revalidation_failed", "not_in_hosts"))
+    if bad:
+        say("Error or not touched: %d (see the results file)" % bad)
 
 
 # ---------------------------------------------------------------------------
@@ -696,8 +761,9 @@ def _add_conn_args(ap):
     ap.add_argument("--connect-timeout", type=int, default=10)
     ap.add_argument("--cmd-timeout", type=int, default=120)
     ap.add_argument("--workers", type=int, default=8)
-    ap.add_argument("--ssh-port", default=DEFAULT_SSH_PORT,
-                    help="control SSH port the guard protects (default 22/tcp)")
+    ap.add_argument("--ssh-port", type=ssh_port_arg,
+                    help="control SSH port the guard protects (default 22/tcp; "
+                         "for apply, the port recorded in the plan)")
 
 
 def main(argv=None):
@@ -754,14 +820,16 @@ def main(argv=None):
     cfg = build_cfg(args)
 
     if args.cmd == "discover":
+        args.ssh_port = args.ssh_port or DEFAULT_SSH_PORT
         do_discover(hosts, cfg, policy, args)
     elif args.cmd == "apply":
         try:
             plan = load_plan(args.plan)
-        except ValueError as e:
+            ssh_port = args.ssh_port or ssh_port_arg(
+                plan.get("options", {}).get("ssh_port", DEFAULT_SSH_PORT))
+        except (ValueError, argparse.ArgumentTypeError) as e:
             say("error: %s" % e)
             return 2
-        ssh_port = plan.get("options", {}).get("ssh_port", args.ssh_port)
         # --force disables the SSH guard; -y/--yes skips per-host confirmation.
         do_apply(plan, hosts, cfg, policy, ssh_port,
                  guard_off=args.force, confirm_skip=args.force_confirm,

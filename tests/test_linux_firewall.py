@@ -253,3 +253,160 @@ def test_discover_scripts_valid_bash():
         r = subprocess.run(["bash", "-n"], input=s, text=True,
                            capture_output=True)
         assert r.returncode == 0, r.stderr
+
+
+# --- apply safety -----------------------------------------------------------
+
+FAKE_FW = """#!/bin/bash
+# state: files runtime/<service|port>=<name> and permanent/...
+cd %s; mode=runtime
+for a in "$@"; do case "$a" in
+  --permanent) mode=permanent ;;
+  --reload) rm -f runtime/*; cp permanent/* runtime/ 2>/dev/null; echo r >> reloads; exit 0 ;;
+  --query-*) [ -e "$mode/$(echo "${a#--query-}" | tr / _)" ]; exit ;;
+  --state) exit 0 ;;
+  --get-default-zone) echo public; exit 0 ;;
+  --get-active-zones) echo public; exit 0 ;;
+  --list-services) ls $mode | sed -n 's/^service=//p' | tr '\\n' ' '; exit 0 ;;
+  --list-ports) ls $mode | sed -n 's/^port=//p' | tr _ / | tr '\\n' ' '; exit 0 ;;
+  --add-*) touch "$mode/$(echo "${a#--add-}" | tr / _)"; exit 0 ;;
+  --remove-*) rm -f "$mode/$(echo "${a#--remove-}" | tr / _)"; exit 0 ;;
+esac; done
+"""
+
+
+class FakeHost:
+    """A host whose firewall-cmd is a stub over two directories."""
+
+    def __init__(self, tmp_path, runtime, permanent, label="web01"):
+        self.dir, self.label, self.seen = tmp_path, label, []
+        for mode, names in (("runtime", runtime), ("permanent", permanent)):
+            (tmp_path / mode).mkdir()
+            for n in names:
+                (tmp_path / mode / n.replace("/", "_")).touch()
+        fw = tmp_path / "firewall-cmd"
+        fw.write_text(FAKE_FW % tmp_path)
+        fw.chmod(0o755)
+
+    def run_one(self, host, script, cfg):
+        import subprocess
+        self.seen.append(host)
+        env = dict(os.environ, PATH="%s:%s" % (self.dir, os.environ["PATH"]))
+        out = subprocess.run(["bash"], input=script, text=True, env=env,
+                             capture_output=True, cwd=str(self.dir))
+        return Result(self.label, ok=True, stdout=out.stdout)
+
+    def rules(self, mode="runtime"):
+        return {p.name.replace("_", "/") for p in (self.dir / mode).iterdir()}
+
+    def apply(self, monkeypatch, pol, ssh_port="22/tcp", hosts=None, force=False):
+        monkeypatch.setattr(lf, "run_one", self.run_one)
+        live = self.run_one(None, lf.build_discover_script(False), None)
+        plan = lf.build_plan([lf.host_record(live, pol, ssh_port, force)], "p", ssh_port)
+        self.seen.clear()
+        hosts = hosts or [{"target": "web01", "user": None, "port": None}]
+        return lf.do_apply(plan, hosts, None, pol, ssh_port, force, True,
+                           str(self.dir / "r.json"))
+
+
+def _policy(services=(), ports=()):
+    return {"hosts": {"web01": {"allow_services": list(services),
+                                "allow_ports": list(ports)}}}
+
+
+def test_runtime_only_allowed_rules_survive_reload(monkeypatch, tmp_path):
+    h = FakeHost(tmp_path, ["service=ssh"], [])
+    res = h.apply(monkeypatch, _policy(["ssh", "https"]))
+    assert res[0]["status"] == "applied"
+    assert h.rules() == {"service=ssh", "service=https"}
+
+
+def test_permanent_only_disallowed_rule_is_removed(monkeypatch, tmp_path):
+    h = FakeHost(tmp_path, ["service=ssh"], ["service=ssh", "service=telnet"])
+    h.apply(monkeypatch, _policy(["ssh", "https"]))
+    assert h.rules() == {"service=ssh", "service=https"}
+
+
+@pytest.mark.parametrize("ssh,port", [("service=ssh", "22/tcp"),
+                                      ("port=2222/tcp", "2222/tcp"),
+                                      ("port=2200-2300/tcp", "2222/tcp")])
+def test_reload_refused_when_blocked_ssh_is_runtime_only(monkeypatch, tmp_path,
+                                                         ssh, port):
+    h = FakeHost(tmp_path, [ssh], [])
+    res = h.apply(monkeypatch, _policy(["https"]), ssh_port=port)
+    assert res[0]["reload"] == "refused" and res[0]["status"] == "partial"
+    assert ssh in h.rules()
+
+
+def test_force_disables_the_reload_guard(monkeypatch, tmp_path):
+    h = FakeHost(tmp_path, ["service=ssh"], [])
+    res = h.apply(monkeypatch, _policy(["https"]), force=True)
+    assert res[0]["reload"] == "ok" and h.rules() == {"service=https"}
+
+
+def test_guard_blocks_a_range_covering_the_ssh_port():
+    ch = lf.compute_changes(set(), set(), set(), {"2200-2300/tcp", "80/tcp"},
+                            set(), set(), "2222/tcp", False)
+    assert ch["remove_ports"] == ["80/tcp"]
+    assert [b["name"] for b in ch["blocked"]] == ["2200-2300/tcp"]
+
+
+@pytest.mark.parametrize("rule,port,want", [
+    ("22/tcp", "22/tcp", True), ("20-30/tcp", "22/tcp", True),
+    ("20-30/udp", "22/tcp", False), ("23-30/tcp", "22/tcp", False)])
+def test_port_covers(rule, port, want):
+    assert lf.port_covers(rule, port) is want
+
+
+def test_ssh_port_argument_is_normalised_and_checked():
+    import argparse
+    assert lf.ssh_port_arg("2222") == lf.ssh_port_arg("2222/tcp") == "2222/tcp"
+    for bad in ("ssh", "0", "70000", "22/udp", "20-30"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            lf.ssh_port_arg(bad)
+
+
+@pytest.mark.parametrize("flag,want", [([], "22/tcp"), (["--ssh-port", "2222"], "2222/tcp")])
+def test_apply_ssh_port_flag_overrides_plan(monkeypatch, tmp_path, flag, want):
+    plan, hosts = tmp_path / "plan.json", tmp_path / "hosts"
+    lf.write_plan(str(plan), lf.build_plan([], "p", "22/tcp"))
+    hosts.write_text("web01\n")
+    got = []
+    monkeypatch.setattr(lf, "do_apply", lambda *a, **k: got.append(a[4]))
+    assert lf.main(["apply", "--plan", str(plan), "-H", str(hosts), "--policy",
+                    os.path.join(FIX, "policy.json")] + flag) == 0
+    assert got == [want]
+
+
+@pytest.mark.parametrize("label", ["admin@web01.hostname.loc", "web01.hostname.loc:2222",
+                                   "admin@web01.hostname.loc:2222"])
+def test_policy_matches_host_written_with_user_or_port(label):
+    assert lf.effective_policy(policy(), label) == \
+        lf.effective_policy(policy(), "web01.hostname.loc")
+
+
+def test_apply_connects_with_the_listed_user_and_port(monkeypatch, tmp_path):
+    host = {"target": "web01", "user": "admin", "port": "2222"}
+    h = FakeHost(tmp_path, ["service=ssh"], ["service=ssh"], "admin@web01:2222")
+    h.apply(monkeypatch, _policy(["ssh", "https"]), hosts=[host])
+    assert h.seen and all(x == host for x in h.seen)
+
+
+def test_apply_never_connects_outside_the_host_list(monkeypatch, tmp_path):
+    h = FakeHost(tmp_path, ["service=ssh"], ["service=ssh"])
+    res = h.apply(monkeypatch, _policy(["ssh", "https"]),
+                  hosts=[{"target": "other", "user": None, "port": None}])
+    assert h.seen == [] and res[0]["status"] == "not_in_hosts"
+
+
+def test_rule_names_are_never_executed(tmp_path):
+    h = FakeHost(tmp_path, [], [])
+    h.run_one(None, lf.build_apply_script("public", ["$(touch pwned)"], [],
+                                          ["1/tcp;touch pwned"], []), None)
+    assert not (tmp_path / "pwned").exists()
+
+
+def test_parse_apply_keeps_partial_output_of_a_lost_connection():
+    out = lf._parse_apply(Result("h", ok=False, error="reset",
+                                 stdout="===APPLY===\nadd service https|ok\n"))
+    assert out["status"] == "error" and out["applied"] == ["add service https"]
