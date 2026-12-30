@@ -10,7 +10,8 @@ repository. Please do not disclose details publicly until a fix is released.
 - SSH and sudo passwords are passed over stdin or the `SSHPASS` environment
   variable, never as command-line arguments.
 - SSH lockout guard: apply refuses to remove the ssh service or the control SSH
-  port unless `--force` is given. Use `--force` only when you have out-of-band
+  port (also inside a port range) unless `--force` is given, and refuses a reload
+  that would drop SSH access open only in the runtime config. Use `--force` only when you have out-of-band
   access to the host.
 - Unmanaged hosts (absent from the policy, no defaults) are reported but never
   reconciled, so an incomplete policy cannot strip a host's rules.

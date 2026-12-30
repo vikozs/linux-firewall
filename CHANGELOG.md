@@ -4,6 +4,28 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 semantic versioning.
 
+## [1.0.1] - 2026-12-30
+
+### Security
+- Zone, service and port names are quoted in the apply script.
+- Remote output is split on newlines only, so unusual characters in it cannot be
+  mistaken for a section header.
+- Hosts are matched by their full `user@host:port` label, and a host that is in
+  the plan but not in the `-H` list is skipped and reported as `not_in_hosts`.
+
+### Fixed
+- apply refuses the reload when it would close SSH access that is open only in
+  the runtime config. `--force` turns this guard off, like the existing one.
+- The SSH port guard also covers port ranges.
+- Changes are computed from both the runtime and the permanent config, so a rule
+  that exists in only one of them is no longer missed.
+- The policy matches hosts written as `user@host:port`.
+- `--ssh-port` is validated and, when given to apply, overrides the plan.
+- A lost connection is reported as `error`, with the rules that were confirmed.
+- A timed-out run keeps the output received so far. With password sudo, the
+  staged script goes to `/dev/shm` when possible, so a full `/tmp` no longer
+  prevents a connection.
+
 ## [1.0.0] - 2026-07-31
 
 Initial release.
