@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-linux_firewall.py — firewalld policy audit and reconciliation for RHEL 9.
+linux_firewall.py: firewalld policy audit and reconciliation for RHEL 9.
 
 Eighth tool in the family (linux-audit, linux-harden, linux-diskspace,
 linux-patch, linux-certs, linux-users, linux-drift). Reuses ssh_exec.py and
@@ -26,12 +26,13 @@ the nftables ruleset for visibility; it does not diff or reconcile that.
 
 Safety
 ------
-  * SSH lockout guard: a change that would remove the ssh service or the control
-    SSH port is blocked unless --force. This is the firewall analogue of
+  * SSH lockout guard: a change that would remove the ssh service, the control SSH
+    port or the port this session came in through is blocked unless --force. This is the firewall analogue of
     linux-harden's password-auth warning.
   * A host with no policy entry (and no defaults) is treated as unmanaged: its
     extra rules are reported but never proposed for removal.
-  * apply re-reads the live ruleset and acts only on still-needed changes.
+  * apply re-reads the live ruleset and acts only on changes that are in the plan
+    and still needed. Anything new since the plan is listed, not applied.
     Permanent changes are written, then reloaded, then verified.
 
 Policy and plan files describe your network exposure. Keep them out of version
@@ -41,19 +42,24 @@ control (see .gitignore).
 import argparse
 import datetime as _dt
 import json
+import os
 import re
+import stat
 import sys
 
 from ssh_exec import SSHConfig, host_label, parse_hosts, run_fleet, run_one
 
-__version__ = "1.0.1"
-BUILD = "2026-12-30.1.0.1"
+__version__ = "1.1.0"
+BUILD = "2026-12-30.1.1.0"
 
 PLAN_SCHEMA = "linux-firewall.rule-plan"
 RESULT_SCHEMA = "linux-firewall.apply-result"
-SCHEMA_VERSION = "1.0"
+SCHEMA_VERSION = "1.1"
+
+EXIT_OK, EXIT_USAGE, EXIT_INCOMPLETE, EXIT_INTERRUPTED = 0, 2, 3, 130
 
 DEFAULT_SSH_PORT = "22/tcp"
+NFT_LIMIT = 200000          # characters of an nftables ruleset kept in the plan
 
 
 # ---------------------------------------------------------------------------
@@ -70,7 +76,10 @@ def load_policy(path):
         except ImportError:
             raise ValueError("%s is YAML but PyYAML is not installed; install "
                              "PyYAML or use a JSON policy" % path)
-        data = yaml.safe_load(text)
+        try:
+            data = yaml.safe_load(text)
+        except yaml.YAMLError as e:
+            raise ValueError("%s is not valid YAML: %s" % (path, e))
     else:
         try:
             data = json.loads(text)
@@ -78,14 +87,68 @@ def load_policy(path):
             raise ValueError("%s is not valid JSON: %s" % (path, e))
     if not isinstance(data, dict):
         raise ValueError("policy must be a mapping at the top level")
+    try:
+        check_policy(data)
+    except ValueError as e:
+        raise ValueError("%s: %s" % (path, e))
     return data
+
+
+def _mapping(value, where, keys=None):
+    """`value` as a dict; keys that start with "_" are comments."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("%s must be a mapping" % where)
+    out = {str(k): v for k, v in value.items() if not str(k).startswith("_")}
+    for k in out:
+        if keys and k not in keys:
+            raise ValueError("%s: unknown key %r (expected %s)"
+                             % (where, k, ", ".join(keys)))
+    return out
+
+
+def check_policy(policy):
+    """Raise ValueError for anything that would not mean what it says.
+
+    A typo here would otherwise close a port, so nothing is guessed.
+    """
+    top = _mapping(policy, "policy", ("groups", "hosts", "defaults"))
+    groups = _mapping(top.get("groups"), "groups")
+    rules = ("allow_services", "allow_ports")
+    specs = [("group %s" % n, s, rules) for n, s in groups.items()]
+    specs += [("host %s" % n, s, rules + ("group",))
+              for n, s in _mapping(top.get("hosts"), "hosts").items()]
+    specs.append(("defaults", top.get("defaults"), rules))
+    for where, spec, keys in specs:
+        spec = _mapping(spec, where, keys)
+        for key in rules:
+            items = spec.get(key)
+            if items is not None and not isinstance(items, list):
+                raise ValueError("%s: %s must be a list" % (where, key))
+            for item in items or []:
+                if key == "allow_ports":
+                    good = not isinstance(item, (bool, float)) and _is_port(_norm_port(item))
+                else:
+                    good = isinstance(item, str) and re.fullmatch(
+                        r"[A-Za-z0-9_][A-Za-z0-9_.-]*", item)
+                if not good:
+                    raise ValueError("%s: %s: %r is not valid" % (where, key, item))
+        if spec.get("group") and spec["group"] not in groups:
+            raise ValueError("%s references unknown group %r" % (where, spec["group"]))
+
+
+def _is_port(p):
+    m = re.fullmatch(r"(\d{1,5})(?:-(\d{1,5}))?/(tcp|udp|sctp|dccp)", p)
+    return bool(m) and int(m.group(1)) <= int(m.group(2) or m.group(1)) < 65536
 
 
 def effective_policy(policy, host):
     """Merged (allowed_services, allowed_ports, managed) for one host.
 
-    managed is False when the host has no entry and no defaults exist, so we
-    never propose removing rules from a host the policy says nothing about.
+    managed is False when the host has no entry and no defaults exist (an empty
+    `defaults` counts as none), so we never propose removing rules from a host the
+    policy says nothing about.
     """
     groups = policy.get("groups") or {}
     hosts = policy.get("hosts") or {}
@@ -110,13 +173,16 @@ def effective_policy(policy, host):
         merge(groups[gname])
     merge(hspec)
 
-    managed = (host in hosts) or (defaults is not None)
+    managed = (host in hosts) or bool(defaults)
     return services, ports, managed
 
 
 def bare_host(label):
     """'user@web01:2222' -> 'web01' (same rules as ssh_exec.parse_hosts)."""
     name = label.split("@", 1)[-1]
+    m = re.match(r"^\[([^]]+)\](?::\d+)?$", name)
+    if m:
+        return m.group(1)
     m = re.match(r"^([^:]*):\d+$", name)
     return m.group(1) if m else name
 
@@ -137,6 +203,16 @@ def port_covers(rule, port):
                 and int(m.group(1)) <= int(number) <= int(m.group(2) or m.group(1)))
 
 
+def covered(port, rules):
+    """True when one of `rules` includes all of `port`, which may be a range.
+    firewalld merges overlapping ranges, so the exact rule may not be listed."""
+    m = re.fullmatch(r"(\d+)(?:-(\d+))?/(\w+)", port)
+    return bool(m) and any(
+        port_covers(r, "%s/%s" % (m.group(1), m.group(3)))
+        and port_covers(r, "%s/%s" % (m.group(2) or m.group(1), m.group(3)))
+        for r in rules)
+
+
 def _norm_port(p):
     """Normalise '8443' -> '8443/tcp', keep '53/udp'."""
     p = str(p).strip()
@@ -151,57 +227,97 @@ def build_discover_script(force_nft):
     force = "1" if force_nft else "0"
     tmpl = r"""
 set -u
+export LC_ALL=C
 FORCE_NFT=__FORCE_NFT__
 echo "===FACTS==="
 echo "hostname=$(hostname -f 2>/dev/null || hostname)"
 echo "distro=$( (. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME") || echo unknown)"
 
+# The port sshd was reached on, for the lockout guard. sudo drops
+# SSH_CONNECTION, so it is looked up in the parent processes.
+pid=$$
+while [ "${pid:-0}" -gt 1 ]; do
+  port=$(tr '\0' '\n' 2>/dev/null <"/proc/$pid/environ" | sed -n 's/^SSH_CONNECTION=.* \([0-9][0-9]*\)$/\1/p')
+  if [ -n "$port" ]; then echo "session_port=$port"; break; fi
+  pid=$(sed -n 's/^PPid:[^0-9]*//p' "/proc/$pid/status" 2>/dev/null)
+done 2>/dev/null
+
 fw_state=absent
 if command -v firewall-cmd >/dev/null 2>&1; then
-  if firewall-cmd --state >/dev/null 2>&1; then fw_state=running; else fw_state=notrunning; fi
+  firewall-cmd --state >/dev/null 2>&1
+  case $? in
+    0) fw_state=running ;;
+    252) fw_state=notrunning ;;      # its own code; anything else is a failure
+    *) fw_state=unknown ;;
+  esac
 fi
 echo "firewalld=$fw_state"
 
-if [ "$fw_state" = running ] && [ "$FORCE_NFT" = 0 ]; then
+# An empty answer and a failed query must not look the same.
+ask() {   # label, then the firewall-cmd arguments
+  label=$1; shift
+  if val=$(firewall-cmd "$@" 2>/dev/null); then echo "$label|$val"
+  else echo "error|firewall-cmd $*: $(firewall-cmd "$@" 2>&1 >/dev/null | head -n 1)"; fi
+}
+
+if [ "$FORCE_NFT" = 1 ] || [ "$fw_state" = absent ] || [ "$fw_state" = notrunning ]; then
+  if command -v nft >/dev/null 2>&1; then
+    echo "backend=nftables"
+    echo "===NFT==="
+    if rules=$(nft list ruleset 2>/dev/null); then printf '%s\n' "$rules"
+    else
+      echo "===PROBLEMS==="
+      echo "nft list ruleset: $(nft list ruleset 2>&1 >/dev/null | head -n 1)"
+    fi
+  else
+    echo "backend=none"
+    echo "===PROBLEMS==="
+    echo "nft is not installed, so the rules could not be read"
+  fi
+elif [ "$fw_state" = unknown ]; then
+  echo "backend=firewalld"
+  echo "===RUNTIME==="
+  echo "error|firewall-cmd --state: $(firewall-cmd --state 2>&1 | head -n 1)"
+else
   echo "backend=firewalld"
   Z="$(firewall-cmd --get-default-zone 2>/dev/null)"
   echo "default_zone=$Z"
-  echo "active_zones=$(firewall-cmd --get-active-zones 2>/dev/null | awk 'NR%2==1' | tr '\n' ' ')"
+  # a zone name starts the line, its interfaces and sources are indented
+  echo "active_zones=$(firewall-cmd --get-active-zones 2>/dev/null | awk '/^[^ \t]/{print $1}' | tr '\n' ' ')"
   echo "===RUNTIME==="
-  echo "services|$(firewall-cmd --zone="$Z" --list-services 2>/dev/null)"
-  echo "ports|$(firewall-cmd --zone="$Z" --list-ports 2>/dev/null)"
+  [ -n "$Z" ] || echo "error|firewall-cmd gave no default zone"
+  ask services --zone="$Z" --list-services
+  ask ports --zone="$Z" --list-ports
   echo "===PERMANENT==="
-  echo "services|$(firewall-cmd --permanent --zone="$Z" --list-services 2>/dev/null)"
-  echo "ports|$(firewall-cmd --permanent --zone="$Z" --list-ports 2>/dev/null)"
-else
-  echo "backend=nftables"
-  echo "===NFT==="
-  if command -v nft >/dev/null 2>&1; then nft list ruleset 2>/dev/null; fi
+  ask services --permanent --zone="$Z" --list-services
+  ask ports --permanent --zone="$Z" --list-ports
 fi
 echo "===END==="
 """
     return tmpl.replace("__FORCE_NFT__", force)
 
 
-def _reload_guard(ssh_port):
+def _reload_guard(ssh_ports):
     """Shell test: true when a reload would close SSH.
 
     `firewall-cmd --reload` discards runtime-only rules, so SSH access that is
     open now but missing from the permanent config would be lost.
     """
-    number, _, proto = ssh_port.partition("/")
-    svc = 'firewall-cmd %s--zone="$Z" --query-service=ssh >/dev/null 2>&1'
-    port = ('firewall-cmd %s--zone="$Z" --list-ports 2>/dev/null | '
+    checks = ['firewall-cmd %s--zone="$Z" --query-service=ssh >/dev/null 2>&1']
+    for ssh_port in ssh_ports:
+        number, _, proto = ssh_port.partition("/")
+        checks.append(
+            'firewall-cmd %s--zone="$Z" --list-ports 2>/dev/null | '
             "tr ' ' '\\n' | awk -F/ -v p=" + number + " -v t=" + proto +
             """ '$2==t{n=split($1,r,"-"); if(p>=r[1]+0 && p<=r[n]+0) f=1} """
             "END{exit !f}'")
     return " || ".join("{ %s && ! { %s; }; }" % (c % "", c % "--permanent ")
-                       for c in (svc, port))
+                       for c in checks)
 
 
 def build_apply_script(zone, add_services, remove_services, add_ports,
-                       remove_ports, ssh_port=None):
-    """ssh_port arms the reload guard; None (--force) disables it."""
+                       remove_ports, ssh_ports=()):
+    """ssh_ports arm the reload guard; none (--force) disable it."""
     lines = ["set -u", 'echo "===APPLY==="', 'Z=%s' % _shquote(zone)]
     for s in add_services:
         lines.append(_fw("--add-service=%s" % s, "add service %s" % s))
@@ -213,9 +329,9 @@ def build_apply_script(zone, add_services, remove_services, add_ports,
         lines.append(_fw("--remove-port=%s" % p, "remove port %s" % p))
     reload = ('if firewall-cmd --reload >/dev/null 2>&1; '
               'then echo "reload|ok"; else echo "reload|fail"; fi')
-    if ssh_port:
+    if ssh_ports:
         reload = ('if %s; then echo "reload|refused"; else %s; fi'
-                  % (_reload_guard(ssh_port), reload))
+                  % (_reload_guard(ssh_ports), reload))
     lines.append(reload)
     # verify: emit the resulting runtime set
     lines.append('echo "verify_services|$(firewall-cmd --zone="$Z" --list-services 2>/dev/null)"')
@@ -247,9 +363,8 @@ def split_sections(stdout):
         s = line.strip()
         m = re.match(r"^===([A-Z]+)===$", s)
         if m:
-            cur = None if m.group(1) == "END" else m.group(1)
-            if cur:
-                out.setdefault(cur, [])
+            cur = m.group(1)
+            out.setdefault(cur, [])
             continue
         if cur is not None:
             out[cur].append(line)
@@ -285,11 +400,12 @@ def parse_rule_block(lines):
 # ---------------------------------------------------------------------------
 
 def compute_changes(allowed_s, allowed_p, runtime_s, runtime_p,
-                    permanent_s, permanent_p, ssh_port, force):
+                    permanent_s, permanent_p, ssh_ports, force):
     """apply edits the permanent config and reloads, so both sides count: a rule
     missing from permanent vanishes on reload, one only in permanent appears."""
     add_s = sorted(allowed_s - (runtime_s & permanent_s))
-    add_p = sorted(allowed_p - (runtime_p & permanent_p))
+    add_p = sorted(p for p in allowed_p if not (covered(p, runtime_p & allowed_p)
+                                                and covered(p, permanent_p & allowed_p)))
     rem_s = sorted((runtime_s | permanent_s) - allowed_s)
     rem_p = sorted((runtime_p | permanent_p) - allowed_p)
 
@@ -299,7 +415,8 @@ def compute_changes(allowed_s, allowed_p, runtime_s, runtime_p,
             rem_s = [s for s in rem_s if s != "ssh"]
             blocked.append({"type": "service", "name": "ssh",
                             "reason": "would remove SSH access (use --force)"})
-        for p in [p for p in rem_p if port_covers(p, ssh_port)]:
+        for p in [p for p in rem_p
+                  if any(port_covers(p, own) for own in ssh_ports)]:
             rem_p.remove(p)
             blocked.append({"type": "port", "name": p,
                             "reason": "would remove the control SSH port (use --force)"})
@@ -327,28 +444,53 @@ def change_count(ch):
 # Host record / plan
 # ---------------------------------------------------------------------------
 
-def host_record(res, policy, ssh_port, force):
-    if not res.ok:
-        return {"host": res.host, "reachable": False, "error": res.error,
+def guarded_ports(ssh_port, facts, host_port=None):
+    """The ports the lockout guard protects on one host: the configured one, and
+    the one sshd was reached on. The host cannot always tell the latter; then it is
+    the port the connection was made to."""
+    own = facts.get("session_port") or str(host_port or "")
+    ports = {ssh_port}
+    if own.isdigit() and 0 < int(own) < 65536:
+        ports.add("%d/tcp" % int(own))
+    return sorted(ports)
+
+
+def host_record(res, policy, ssh_port, force, host_port=None):
+    def failed(error):
+        return {"host": res.host, "reachable": False, "error": error,
                 "facts": {}, "backend": None, "managed": False,
                 "changes": {}, "counts": {"changes": 0, "drift_rt_perm": 0}}
+
+    if not res.ok:
+        return failed(res.error)
     sec = split_sections(res.stdout)
+    if "END" not in sec:
+        return failed("the output was cut off")
+    errors = [line.split("|", 1)[1].strip()
+              for line in sec.get("RUNTIME", []) + sec.get("PERMANENT", [])
+              if line.startswith("error|")]
+    if errors:
+        # No rules here would read as "nothing is open". It is unknown.
+        return failed("the rules could not be read: %s" % "; ".join(errors))
     facts = parse_facts(sec.get("FACTS", []))
     backend = facts.get("backend", "unknown")
     rec = {
         "host": res.host,
-        "hostname": facts.get("hostname", res.host),
+        "hostname": facts.get("hostname") or res.host,
         "reachable": True, "error": None, "facts": facts,
         "backend": backend, "default_zone": facts.get("default_zone", ""),
+        "problems": [p.strip() for p in sec.get("PROBLEMS", []) if p.strip()],
     }
     if backend != "firewalld":
+        nft = "\n".join(sec.get("NFT", []))
         rec.update({"managed": False, "changes": {}, "unsupported": True,
-                    "nft": "\n".join(sec.get("NFT", []))[:20000],
+                    "nft": nft[:NFT_LIMIT], "nft_truncated": len(nft) > NFT_LIMIT,
                     "counts": {"changes": 0, "drift_rt_perm": 0}})
         return rec
 
     rt_s, rt_p = parse_rule_block(sec.get("RUNTIME", []))
     pm_s, pm_p = parse_rule_block(sec.get("PERMANENT", []))
+    rec["ssh_ports"] = guarded_ports(ssh_port, facts, host_port)
     allowed_s, allowed_p, managed = effective_policy(policy, res.host)
     rec["runtime"] = {"services": sorted(rt_s), "ports": sorted(rt_p)}
     rec["permanent"] = {"services": sorted(pm_s), "ports": sorted(pm_p)}
@@ -357,7 +499,7 @@ def host_record(res, policy, ssh_port, force):
     rec["rt_perm_drift"] = runtime_vs_permanent(rt_s, rt_p, pm_s, pm_p)
     if managed:
         rec["changes"] = compute_changes(allowed_s, allowed_p, rt_s, rt_p,
-                                         pm_s, pm_p, ssh_port, force)
+                                         pm_s, pm_p, rec["ssh_ports"], force)
     else:
         rec["changes"] = {"add_services": [], "remove_services": [],
                           "add_ports": [], "remove_ports": [], "blocked": [],
@@ -383,6 +525,7 @@ def build_plan(records, policy_path, ssh_port):
             "hosts_total": len(records),
             "hosts_reachable": len(ok),
             "hosts_failed": len(records) - len(ok),
+            "hosts_incomplete": sum(1 for r in ok if r["problems"]),
             "hosts_firewalld": sum(1 for r in ok if r["backend"] == "firewalld"),
             "hosts_unmanaged": sum(1 for r in ok if r["backend"] == "firewalld"
                                    and not r["managed"]),
@@ -394,7 +537,22 @@ def build_plan(records, policy_path, ssh_port):
     }
 
 
+def make_private(path):
+    """Create `path` for the owner only, or take the others' rights away.
+
+    The files describe what is open on which host. Devices such as /dev/stdout are
+    left alone.
+    """
+    fd = os.open(path, os.O_CREAT | os.O_WRONLY, 0o600)
+    try:
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+
+
 def write_plan(path, plan):
+    make_private(path)
     with open(path, "w") as fh:
         json.dump(plan, fh, indent=2)
         fh.write("\n")
@@ -408,6 +566,9 @@ def load_plan(path):
         raise ValueError("%s is not valid JSON: %s" % (path, e))
     if not isinstance(plan, dict) or plan.get("schema") != PLAN_SCHEMA:
         raise ValueError("not a %s file: %s" % (PLAN_SCHEMA, path))
+    if not isinstance(plan.get("hosts"), list) or not all(
+            isinstance(h, dict) and h.get("host") for h in plan["hosts"]):
+        raise ValueError("%s is not a complete plan: no host list" % path)
     return plan
 
 
@@ -431,7 +592,7 @@ CHANGE_FILL = {
 def write_report(path, plan):
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
-    from xlsx_safe import guard, safe_sheet_name, sweep, verify
+    from xlsx_safe import clean, guard, safe_sheet_name, sweep, verify
 
     wb = Workbook()
     used = set()
@@ -454,25 +615,30 @@ def write_report(path, plan):
             cell.fill = PatternFill("solid", fgColor=fill)
             cell.font = Font(color=font)
 
+    def row(ws, values):
+        ws.append([clean(v) for v in values])
+        for c in ws[ws.max_row]:
+            guard(c)
+
+    # Hosts are named as in the host list: what a machine calls itself may be
+    # empty, or the same on two machines.
     hosts = plan["hosts"]
     ok = [h for h in hosts if h["reachable"]]
 
     ws = wb.active
     ws.title = safe_sheet_name("Summary", used)
-    header(ws, ["Host", "Backend", "Zone", "Changes", "Blocked",
+    header(ws, ["Host", "Reported name", "Backend", "Zone", "Changes", "Blocked",
                 "RT/perm drift", "Managed"])
     for h in sorted(ok, key=lambda x: -x["counts"]["changes"]):
-        ws.append([h["hostname"], h.get("backend", ""), h.get("default_zone", ""),
+        row(ws, [h["host"], h["hostname"], h.get("backend", ""), h.get("default_zone", ""),
                    h["counts"]["changes"], h["counts"].get("blocked", 0),
                    h["counts"]["drift_rt_perm"],
                    "yes" if h.get("managed") else "no"])
-        for c in ws[ws.max_row]:
-            guard(c)
         if h["counts"]["changes"]:
-            ws.cell(ws.max_row, 4).fill = PatternFill("solid", fgColor=LOW)
+            ws.cell(ws.max_row, 5).fill = PatternFill("solid", fgColor=LOW)
         if h["counts"].get("blocked"):
-            ws.cell(ws.max_row, 5).fill = PatternFill("solid", fgColor=MED)
-            ws.cell(ws.max_row, 5).font = Font(color="FFFFFF")
+            ws.cell(ws.max_row, 6).fill = PatternFill("solid", fgColor=MED)
+            ws.cell(ws.max_row, 6).font = Font(color="FFFFFF")
 
     ws = sheet("Policy Drift")
     header(ws, ["Host", "Change", "Type", "Name"])
@@ -483,14 +649,10 @@ def write_report(path, plan):
                 + [("add port", "port", p) for p in ch.get("add_ports", [])]
                 + [("remove port", "port", p) for p in ch.get("remove_ports", [])])
         for change, typ, name in rows:
-            ws.append([h["hostname"], change, typ, name])
-            for c in ws[ws.max_row]:
-                guard(c)
+            row(ws, [h["host"], change, typ, name])
             paint(ws, 2, change)
         for b in ch.get("blocked", []):
-            ws.append([h["hostname"], "blocked (%s)" % b["reason"], b["type"], b["name"]])
-            for c in ws[ws.max_row]:
-                guard(c)
+            row(ws, [h["host"], "blocked (%s)" % b["reason"], b["type"], b["name"]])
             paint(ws, 2, "blocked")
 
     ws = sheet("Effective Rules")
@@ -498,37 +660,41 @@ def write_report(path, plan):
                 "Policy services", "Policy ports"])
     for h in ok:
         if h["backend"] != "firewalld":
-            ws.append([h["hostname"], "", "(nftables backend, not diffed)", "", "", ""])
-            for c in ws[ws.max_row]:
-                guard(c)
+            row(ws, [h["host"], "", "(%s, not diffed)" % h["backend"], "", "", ""])
             continue
-        ws.append([h["hostname"], h.get("default_zone", ""),
+        row(ws, [h["host"], h.get("default_zone", ""),
                    " ".join(h["runtime"]["services"]),
                    " ".join(h["runtime"]["ports"]),
                    " ".join(h["policy"]["services"]),
                    " ".join(h["policy"]["ports"])])
-        for c in ws[ws.max_row]:
-            guard(c)
 
     ws = sheet("Runtime vs Permanent")
     header(ws, ["Host", "Type", "Name", "In runtime", "In permanent"])
     for h in ok:
         for d in h.get("rt_perm_drift", []):
-            ws.append([h["hostname"], d["type"], d["name"],
+            row(ws, [h["host"], d["type"], d["name"],
                        "yes" if d["runtime"] else "", "yes" if d["permanent"] else ""])
-            for c in ws[ws.max_row]:
-                guard(c)
             ws.cell(ws.max_row, 3).fill = PatternFill("solid", fgColor=LOW)
 
     ws = sheet("Errors")
     header(ws, ["Host", "Error"])
     for h in hosts:
         if not h["reachable"]:
-            ws.append([h["host"], h.get("error") or "unreachable"])
+            row(ws, [h["host"], h.get("error") or "unreachable"])
             for c in ws[ws.max_row]:
-                guard(c)
                 c.fill = PatternFill("solid", fgColor=HIGH)
                 c.font = Font(color="FFFFFF")
+        for p in h.get("problems") or []:
+            row(ws, [h["host"], "incomplete: %s" % p])
+
+    ws = sheet("nftables")
+    header(ws, ["Host", "Ruleset"])
+    for h in ok:
+        for line in (h.get("nft") or "").splitlines():
+            row(ws, [h["host"], line.expandtabs(4)])
+        if h.get("nft_truncated"):
+            row(ws, [h["host"], "(cut here: the ruleset is longer)"])
+    ws.column_dimensions["B"].width = 100
 
     ws = sheet("About")
     s = plan["summary"]
@@ -543,6 +709,7 @@ def write_report(path, plan):
         ("Hosts reachable", s["hosts_reachable"]),
         ("Hosts on firewalld", s["hosts_firewalld"]),
         ("Hosts unmanaged (no policy)", s["hosts_unmanaged"]),
+        ("Hosts read only in part", s.get("hosts_incomplete", "")),
         ("Total changes", s["total_changes"]),
         ("Blocked by SSH guard", s["blocked"]),
         ("Runtime/permanent drift", s["rt_perm_drift"]),
@@ -551,8 +718,7 @@ def write_report(path, plan):
                  "unless --force. Unmanaged hosts are reported, not changed."),
     ]
     for k, v in about:
-        ws.append([k, v])
-        guard(ws.cell(ws.max_row, 2))
+        row(ws, [k, v])
     ws.column_dimensions["A"].width = 28
     ws.column_dimensions["B"].width = 74
 
@@ -563,6 +729,7 @@ def write_report(path, plan):
                     w.column_dimensions[col].width or 0, 16)
 
     swept = sweep(wb)
+    make_private(path)
     wb.save(path)
     bad = verify(path)
     if bad:
@@ -574,26 +741,38 @@ def write_report(path, plan):
 # Orchestration
 # ---------------------------------------------------------------------------
 
+def printable(msg):
+    """Names and errors come from remote machines, so anything that could drive
+    the terminal is shown as an escape instead."""
+    return "".join(c if c.isprintable() or c == "\n"
+                   else c.encode("unicode_escape").decode() for c in str(msg))
+
+
 def say(msg):
-    print(msg, file=sys.stderr, flush=True)
+    print(printable(msg).encode("utf-8", "backslashreplace").decode(),
+          file=sys.stderr, flush=True)
 
 
 def do_discover(hosts, cfg, policy, args):
-    say("linux-firewall %s [build %s] — discover, %d host(s)"
+    say("linux-firewall %s [build %s]: discover, %d host(s)"
         % (__version__, BUILD, len(hosts)))
     script = build_discover_script(args.backend == "nftables")
     records = []
+    ports = {host_label(h): h.get("port") or cfg.port for h in hosts}
     for res in run_fleet(hosts, script, cfg, workers=args.workers):
         # guard evaluated (force=False) so blocked removals surface in the plan
-        rec = host_record(res, policy, args.ssh_port, force=False)
+        rec = host_record(res, policy, args.ssh_port, force=False,
+                          host_port=ports.get(res.host))
         records.append(rec)
         if not rec["reachable"]:
             say("  %-40s FAILED: %s" % (res.host, rec["error"]))
         elif rec["backend"] != "firewalld":
-            say("  %-40s %s (not diffed)" % (rec["hostname"], rec["backend"]))
+            say("  %-40s %s (not diffed)" % (res.host, rec["backend"]))
+            for p in rec["problems"]:
+                say("    incomplete: %s" % p)
         else:
             say("  %-40s %d change(s)%s%s"
-                % (rec["hostname"], rec["counts"]["changes"],
+                % (res.host, rec["counts"]["changes"],
                    "  %d blocked" % rec["counts"]["blocked"] if rec["counts"].get("blocked") else "",
                    "  unmanaged" if not rec["managed"] else ""))
     records.sort(key=lambda r: (not r["reachable"], -r["counts"]["changes"]))
@@ -611,86 +790,162 @@ def _confirm(prompt, force):
     if force:
         return True
     try:
-        return input(prompt + " [y/N] ").strip().lower() in ("y", "yes")
+        return input(printable(prompt) + " [y/N] ").strip().lower() in ("y", "yes")
     except EOFError:
         return False
 
 
+KINDS = ("add_services", "remove_services", "add_ports", "remove_ports")
+
+
+def split_by_plan(live, planned, guard_off):
+    """(changes that are in the plan and still needed, {kind: names} not in it).
+
+    With the guard off, what the plan lists as blocked counts as planned.
+    """
+    blocked = {"remove_services": set(), "remove_ports": set()}
+    if guard_off:
+        for b in planned.get("blocked", []):
+            blocked["remove_%ss" % b["type"]].add(b["name"])
+    todo, new = {"blocked": live["blocked"]}, {}
+    for kind in KINDS:
+        known = set(planned.get(kind, [])) | blocked.get(kind, set())
+        todo[kind] = [n for n in live[kind] if n in known]
+        extra = [n for n in live[kind] if n not in known]
+        if extra:
+            new[kind] = extra
+    return todo, new
+
+
 def do_apply(plan, hosts, cfg, policy, ssh_port, guard_off, confirm_skip, results_path):
-    say("linux-firewall %s [build %s] — apply%s"
+    say("linux-firewall %s [build %s]: apply%s"
         % (__version__, BUILD, " (--force: SSH guard OFF)" if guard_off else ""))
     by_label = {host_label(h): h for h in hosts}
     results = []
-    for prec in plan["hosts"]:
-        if not prec["reachable"] or prec.get("backend") != "firewalld":
-            continue
-        if not prec.get("managed") or prec["counts"]["changes"] == 0:
-            continue
-        host = by_label.get(prec["host"])
-        if host is None:
-            # -H is the boundary: never connect to a host only the plan names.
-            results.append({"host": prec["host"], "reachable": None,
-                            "error": "not in the -H host list",
-                            "status": "not_in_hosts"})
-            say("  %-40s skipped: not in the -H host list" % prec["host"])
-            continue
-        # RE-VALIDATE against live ruleset
-        live = run_one(host, build_discover_script(False), cfg)
-        rec = host_record(live, policy, ssh_port, force=guard_off)
-        if not rec["reachable"] or rec["backend"] != "firewalld":
-            results.append({"host": prec["host"], "reachable": rec["reachable"],
-                            "status": "revalidation_failed"})
-            say("  %-40s re-validation failed" % prec["host"])
-            continue
-        ch = rec["changes"]
-        if change_count(ch) == 0:
-            results.append({"host": prec["host"], "reachable": True,
-                            "status": "already_converged", "applied": []})
-            say("  %-40s already converged" % rec["hostname"])
-            continue
-        summary = _describe(ch)
-        if ch.get("blocked"):
-            say("  %-40s SSH guard blocking: %s"
-                % (rec["hostname"], ", ".join(b["name"] for b in ch["blocked"])))
-        if not _confirm("  Apply to %s [%s]?" % (rec["hostname"], summary), confirm_skip):
-            results.append({"host": prec["host"], "reachable": True,
-                            "status": "skipped"})
-            say("    skipped")
-            continue
-        out = run_one(host, build_apply_script(
-            rec["default_zone"], ch["add_services"], ch["remove_services"],
-            ch["add_ports"], ch["remove_ports"],
-            ssh_port=None if guard_off else ssh_port), cfg)
-        parsed = _parse_apply(out)
-        parsed.update({"host": prec["host"], "reachable": True,
-                       "blocked": ch.get("blocked", [])})
-        results.append(parsed)
-        say("    %s (reload %s)" % (parsed["status"], parsed.get("reload", "?")))
-        if parsed.get("reload") == "refused":
-            say("    SSH is open only in the runtime config; a reload would close "
-                "it. Permanent rules were written but not loaded. Add SSH to the "
-                "policy, or use --force.")
+    # Written first, so that a path that cannot be written stops the run here, and
+    # after every host, so that an interruption loses nothing.
     _write_results(results_path, plan, results)
-    _summarize(results)
+    try:
+        for prec in plan["hosts"]:
+            if (not prec["reachable"] or prec.get("backend") != "firewalld"
+                    or not prec.get("managed")):
+                continue
+            blocked = guard_off and prec["counts"].get("blocked")
+            if not prec["counts"]["changes"] and not blocked:
+                continue
+            entry = {"host": prec["host"], "reachable": None, "error": None,
+                     "status": "interrupted"}
+            results.append(entry)
+            _apply_host(entry, prec, by_label.get(prec["host"]), cfg, policy, ssh_port,
+                        guard_off, confirm_skip,
+                        lambda: _write_results(results_path, plan, results))
+            _write_results(results_path, plan, results)
+    finally:
+        _write_results(results_path, plan, results)
+        say("Results: %s" % results_path)
+        _summarize(results)
     return results
 
 
+def _apply_host(entry, prec, host, cfg, policy, ssh_port, guard_off, confirm_skip, save):
+    label = prec["host"]
+    if host is None:
+        # -H is the boundary: never connect to a host only the plan names.
+        entry.update(error="not in the -H host list", status="not_in_hosts")
+        say("  %-40s skipped: not in the -H host list" % label)
+        return
+    # RE-VALIDATE against live ruleset
+    live = run_one(host, build_discover_script(False), cfg)
+    rec = host_record(live, policy, ssh_port, force=guard_off,
+                      host_port=host.get("port") or getattr(cfg, "port", None))
+    entry["reachable"] = rec["reachable"]
+    error = rec["error"]
+    if not error and rec["backend"] != "firewalld":
+        error = "firewalld is not running any more"
+    if not error and not rec["managed"]:
+        error = "the policy does not cover this host any more"
+    if error:
+        entry.update(error=error, status="revalidation_failed")
+        say("  %-40s re-validation failed: %s" % (label, error))
+        return
+    ch, new = split_by_plan(rec["changes"], prec["changes"], guard_off)
+    entry["blocked"] = ch["blocked"]
+    if new:
+        entry["not_in_plan"] = new
+        say("  %-40s not in the plan, left alone (run discover again): %s"
+            % (label, _describe(new)))
+    if ch["blocked"]:
+        say("  %-40s SSH guard blocking: %s"
+            % (label, ", ".join(b["name"] for b in ch["blocked"])))
+    if change_count(ch) == 0:
+        entry.update(status="already_converged", applied=[])
+        say("  %-40s nothing from the plan is left to do" % label)
+        return
+    # A reload makes the permanent config live, so it would also carry out a change
+    # that nobody has reviewed.
+    drift = {d["name"] for d in rec["rt_perm_drift"]}
+    unseen = sorted(drift & {n for names in new.values() for n in names})
+    if unseen:
+        entry.update(status="plan_outdated",
+                     error="a reload would also change: %s" % ", ".join(unseen))
+        say("    not touched: %s" % entry["error"])
+        return
+    name = ("" if rec["hostname"] == host["target"]
+            else " (calls itself %s)" % rec["hostname"])
+    if not _confirm("  Apply to %s%s [%s]?" % (label, name, _describe(ch)), confirm_skip):
+        entry["status"] = "skipped"
+        say("    skipped")
+        return
+    # Written before the change: if this run dies now, its state is not known.
+    entry["unknown"] = _describe(ch)
+    save()
+    out = run_one(host, build_apply_script(
+        rec["default_zone"], ch["add_services"], ch["remove_services"],
+        ch["add_ports"], ch["remove_ports"],
+        ssh_ports=() if guard_off else rec["ssh_ports"]), cfg)
+    del entry["unknown"]
+    entry.update(_parse_apply(out))
+    if entry["status"] == "applied":
+        _verify(entry, rec, new)
+    say("    %s (reload %s)" % (entry["status"], entry["reload"] or "unknown"))
+    if entry["error"]:
+        say("    ERROR: %s" % entry["error"])
+    if entry["failed"]:
+        say("    failed: %s" % ", ".join(entry["failed"]))
+    if entry["reload"] == "refused":
+        say("    SSH is open only in the runtime config; a reload would close "
+            "it. Permanent rules were written but not loaded. Add SSH to the "
+            "policy, or use --force.")
+
+
+def _verify(entry, rec, new):
+    """Compare the rules after the reload with the policy, apart from what was
+    left alone on purpose."""
+    services, ports = entry.pop("live")
+    left = {b["name"] for b in entry["blocked"]} | {n for v in new.values() for n in v}
+    have = services | ports
+    want = set(rec["policy"]["services"]) | set(rec["policy"]["ports"])
+    missing = sorted(n for n in want - have - left if not covered(n, ports))
+    extra = sorted(have - want - left)
+    if missing or extra:
+        entry.update(status="verify_failed", missing=missing, extra=extra,
+                     error="after the reload, missing: %s; still open: %s"
+                           % (", ".join(missing) or "none", ", ".join(extra) or "none"))
+
+
 def _describe(ch):
-    bits = []
-    if ch["add_services"]:
-        bits.append("+svc " + ",".join(ch["add_services"]))
-    if ch["remove_services"]:
-        bits.append("-svc " + ",".join(ch["remove_services"]))
-    if ch["add_ports"]:
-        bits.append("+port " + ",".join(ch["add_ports"]))
-    if ch["remove_ports"]:
-        bits.append("-port " + ",".join(ch["remove_ports"]))
-    return "; ".join(bits) or "no changes"
+    signs = ("+svc ", "-svc ", "+port ", "-port ")
+    return "; ".join(sign + ",".join(ch[kind]) for sign, kind in zip(signs, KINDS)
+                     if ch.get(kind)) or "no changes"
 
 
 def _parse_apply(res):
     applied, failed, reload_ok = [], [], None
-    for line in split_sections(res.stdout).get("APPLY", []):
+    sec = split_sections(res.stdout)
+    lines = sec.get("APPLY", [])
+    live = parse_rule_block([line[len("verify_"):] for line in lines
+                             if line.startswith("verify_")])
+    for line in lines:
         if "|" not in line:
             continue
         label, st = line.rsplit("|", 1)
@@ -700,10 +955,14 @@ def _parse_apply(res):
         elif label.startswith(("add ", "remove ")):
             (applied if st == "ok" else failed).append(label)
     status = "applied" if not failed and reload_ok == "ok" else "partial"
-    if not res.ok:                    # connection lost: the rest is unknown
-        status = "error"
-    return {"status": status, "applied": applied, "failed": failed,
-            "reload": reload_ok, "error": res.error}
+    error = res.error
+    if not res.ok or "END" not in sec:     # connection lost: the rest is unknown
+        status, error = "error", error or "the output was cut off"
+    out = {"status": status, "applied": applied, "failed": failed,
+           "reload": reload_ok, "error": error}
+    if status == "applied":
+        out["live"] = live
+    return out
 
 
 def _write_results(path, plan, results):
@@ -713,10 +972,15 @@ def _write_results(path, plan, results):
            "plan": {"generated": plan.get("generated"),
                     "generator": plan.get("generator")},
            "hosts": results}
+    make_private(path)
     with open(path, "w") as fh:
         json.dump(doc, fh, indent=2)
         fh.write("\n")
-    say("Results: %s" % path)
+
+
+# Statuses that mean the plan was not carried out as asked.
+FAILED = ("partial", "error", "revalidation_failed", "verify_failed", "plan_outdated",
+          "interrupted")
 
 
 def _summarize(results):
@@ -725,9 +989,10 @@ def _summarize(results):
     say("\nApplied: %d  partial: %d  skipped: %d  converged: %d"
         % (c.get("applied", 0), c.get("partial", 0), c.get("skipped", 0),
            c.get("already_converged", 0)))
-    bad = sum(c.get(k, 0) for k in ("error", "revalidation_failed", "not_in_hosts"))
-    if bad:
-        say("Error or not touched: %d (see the results file)" % bad)
+    rest = ["%s: %d" % (k.replace("_", " "), c[k])
+            for k in FAILED[1:] + ("not_in_hosts",) if c.get(k)]
+    if rest:
+        say("  ".join(rest))
 
 
 # ---------------------------------------------------------------------------
@@ -799,42 +1064,43 @@ def main(argv=None):
 
     args = ap.parse_args(argv)
 
-    if args.cmd == "report":
-        try:
-            plan = load_plan(args.plan)
-        except ValueError as e:
-            say("error: %s" % e)
-            return 2
-        write_report(args.output, plan)
-        say("Report: %s" % args.output)
-        return 0
-
-    hosts = parse_hosts(args.hosts) if getattr(args, "hosts", None) else []
-    if not hosts:
-        ap.error("no hosts: pass -H/--hosts FILE")
     try:
-        policy = load_policy(args.policy)
-    except (ValueError, OSError) as e:
-        say("error: %s" % e)
-        return 2
-    cfg = build_cfg(args)
-
-    if args.cmd == "discover":
-        args.ssh_port = args.ssh_port or DEFAULT_SSH_PORT
-        do_discover(hosts, cfg, policy, args)
-    elif args.cmd == "apply":
-        try:
+        if args.cmd == "report":
             plan = load_plan(args.plan)
-            ssh_port = args.ssh_port or ssh_port_arg(
-                plan.get("options", {}).get("ssh_port", DEFAULT_SSH_PORT))
-        except (ValueError, argparse.ArgumentTypeError) as e:
-            say("error: %s" % e)
-            return 2
-        # --force disables the SSH guard; -y/--yes skips per-host confirmation.
-        do_apply(plan, hosts, cfg, policy, ssh_port,
-                 guard_off=args.force, confirm_skip=args.force_confirm,
-                 results_path=args.results)
-    return 0
+            try:
+                write_report(args.output, plan)
+            except (KeyError, TypeError, AttributeError) as e:
+                raise ValueError("%s is not a complete plan: %r" % (args.plan, e))
+            say("Report: %s" % args.output)
+            return EXIT_OK
+
+        hosts = parse_hosts(args.hosts) if args.hosts else []
+        if not hosts:
+            ap.error("no hosts: pass -H/--hosts FILE")
+        policy = load_policy(args.policy)
+        if args.cmd == "discover":
+            args.ssh_port = args.ssh_port or DEFAULT_SSH_PORT
+            s = do_discover(hosts, build_cfg(args), policy, args)["summary"]
+            bad = s["hosts_failed"] or s["hosts_incomplete"]
+        else:
+            plan = load_plan(args.plan)
+            try:
+                ssh_port = args.ssh_port or ssh_port_arg(
+                    plan.get("options", {}).get("ssh_port", DEFAULT_SSH_PORT))
+            except argparse.ArgumentTypeError as e:
+                raise ValueError("%s: ssh_port: %s" % (args.plan, e))
+            # --force disables the SSH guard; -y/--yes skips per-host confirmation.
+            results = do_apply(plan, hosts, build_cfg(args), policy, ssh_port,
+                               guard_off=args.force, confirm_skip=args.force_confirm,
+                               results_path=args.results)
+            bad = any(r["status"] in FAILED for r in results)
+    except (OSError, RuntimeError, ValueError) as e:
+        say("error: %s" % e)
+        return EXIT_USAGE
+    except KeyboardInterrupt:
+        say("\ninterrupted")
+        return EXIT_INTERRUPTED
+    return EXIT_INCOMPLETE if bad else EXIT_OK
 
 
 if __name__ == "__main__":

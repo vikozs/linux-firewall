@@ -4,6 +4,42 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 semantic versioning.
 
+## [1.1.0] - 2026-12-30
+
+### Security
+- The lockout guard also protects the port that the SSH session itself came in
+  through, not only the one from `--ssh-port`.
+- A host or user name that starts with `-` is refused.
+
+### Added
+- The policy is checked before the first connection: unknown keys and groups,
+  values that are not lists, and invalid names or ports are errors.
+- After the reload the rules are compared with the policy. A difference is
+  reported as `verify_failed`, with what is missing and what is still open.
+- Exit code 3 when a host could not be reached, read or reconciled, and 2 with a
+  short message for a missing or invalid file.
+- Results are written after every host, also when apply is interrupted.
+- The report has a sheet with the nftables rules. A ruleset that was cut is marked.
+- IPv6 addresses with a port in the host list: `[2001:db8::1]:2222`.
+
+### Changed
+- apply only makes changes that are in the plan. New ones are listed under
+  `not_in_plan`, and a host where the reload would carry them out is left alone as
+  `plan_outdated`.
+- An empty `defaults` in the policy no longer makes every host managed.
+- The prompt and the report name a host as in the host list. The name it reports
+  is shown next to it.
+- Plan, results and report are readable by the owner only.
+
+### Fixed
+- A failed `firewall-cmd` or `nft` query is reported, not taken for an empty rule
+  set, and so is output that was cut off.
+- `--force` skipped hosts where every change was blocked by the guard.
+- Active zones with both interfaces and sources were listed wrongly.
+- A port inside an allowed range is not proposed again on every run.
+- The summary of apply includes hosts that failed.
+- Control characters from a host stopped the report, and reached the terminal.
+
 ## [1.0.1] - 2026-12-30
 
 ### Security
